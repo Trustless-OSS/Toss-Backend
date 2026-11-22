@@ -16,7 +16,12 @@ use crate::{
         contributor::repository::ensure_contributor,
         escrow::{
             milestone::MilestoneStatus,
-            trustless_work::{api_client::tw_fetch, escrow_service::TrustlessWorkAPI},
+            trustless_work::{
+                api_client::tw_fetch,
+                escrow_service::{
+                    restore_released_milestone_evidence, strip_escrow_metadata, TrustlessWorkAPI,
+                },
+            },
         },
     },
     shared::models::{Bounty, Repo},
@@ -340,26 +345,6 @@ pub async fn resolve_milestone_dispute(
     }
 }
 
-pub fn strip_escrow_metadata(escrow_data: &Value) -> Value {
-    let mut payload = escrow_data.clone();
-    if let Some(obj) = payload.as_object_mut() {
-        for key in [
-            "type",
-            "createdAt",
-            "updatedAt",
-            "balance",
-            "inconsistencies",
-            "contractBaseId",
-            "receiverMemo",
-            "contractId",
-            "signer",
-        ] {
-            obj.remove(key);
-        }
-    }
-    payload
-}
-
 pub async fn zero_milestone_on_chain(
     state: &AppState,
     repo: &Repo,
@@ -390,6 +375,7 @@ pub async fn zero_milestone_on_chain(
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
+    restore_released_milestone_evidence(&mut new_milestones);
 
     let index = milestone_index as usize;
     if index >= new_milestones.len() {
