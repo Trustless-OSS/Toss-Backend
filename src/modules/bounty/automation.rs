@@ -20,7 +20,8 @@ use crate::{
             },
             comments,
             handlers::helpers::{
-                dispute_milestone, explorer_tx_url, extract_issue_number, resolve_milestone_dispute,
+                dispute_milestone, explorer_tx_url, extract_issue_numbers,
+                resolve_milestone_dispute,
             },
         },
         notification::{
@@ -405,7 +406,7 @@ fn confirm_payout_pull_request(
         };
     }
 
-    if extract_issue_number(pr.body.as_deref()) != Some(issue_number) {
+    if !extract_issue_numbers(pr.body.as_deref()).contains(&issue_number) {
         return MergeConfirmation::Blocked {
             reason: format!(
                 "PR #{} no longer references issue #{issue_number}",
@@ -808,6 +809,36 @@ mod tests {
             confirm_payout_pull_request(&pull(true, "Closes #7", 42), 7, Some(42)),
             MergeConfirmation::Merged
         );
+    }
+
+    #[test]
+    fn one_pr_authorizes_each_linked_issue_only_for_its_assignee() {
+        let mut pr = pull(true, "Closes #7, fixes #8\nResolves #9\nCloses #7", 42);
+        for number in [7, 8, 9] {
+            assert_eq!(
+                confirm_payout_pull_request(&pr, number, Some(42)),
+                MergeConfirmation::Merged
+            );
+            assert!(matches!(
+                confirm_payout_pull_request(&pr, number, Some(99)),
+                MergeConfirmation::Blocked { .. }
+            ));
+        }
+        assert!(matches!(
+            confirm_payout_pull_request(&pr, 10, Some(42)),
+            MergeConfirmation::Blocked { .. }
+        ));
+        pr.merged = false;
+        assert!(matches!(
+            confirm_payout_pull_request(&pr, 9, Some(42)),
+            MergeConfirmation::NotMerged { .. }
+        ));
+        pr.merged = true;
+        pr.labels.push(serde_json::json!({"name": "rejected"}));
+        assert!(matches!(
+            confirm_payout_pull_request(&pr, 9, Some(42)),
+            MergeConfirmation::Blocked { .. }
+        ));
     }
 
     #[test]

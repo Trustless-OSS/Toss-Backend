@@ -71,6 +71,18 @@ pub fn extract_issue_number(body: Option<&str>) -> Option<i32> {
         .and_then(|m| m.as_str().parse().ok())
 }
 
+pub fn extract_issue_numbers(body: Option<&str>) -> Vec<i32> {
+    let mut numbers = Vec::new();
+    for captures in ISSUE_NUMBER_RE.captures_iter(body.unwrap_or_default()) {
+        if let Ok(number) = captures[1].parse::<i32>() {
+            if number > 0 && !numbers.contains(&number) {
+                numbers.push(number);
+            }
+        }
+    }
+    numbers
+}
+
 pub fn extract_manual_amount(body: Option<&str>) -> Option<Decimal> {
     let body = body?;
     let amount_str = MANUAL_AMOUNT_RE.captures(body)?.get(1)?.as_str();
@@ -486,6 +498,21 @@ mod tests {
         assert_eq!(extract_issue_number(Some("Closes #42")), Some(42));
         assert_eq!(extract_issue_number(Some("fixes: # 17")), Some(17));
         assert_eq!(extract_issue_number(Some("related to #9")), None);
+    }
+
+    #[test]
+    fn extracts_all_distinct_linked_issues() {
+        assert_eq!(
+            extract_issue_numbers(Some("Closes #42, fixes: # 17\nRESOLVES #8\nCloses #42")),
+            vec![42, 17, 8]
+        );
+        assert!(extract_issue_numbers(None).is_empty());
+        assert!(extract_issue_numbers(Some("related to #9")).is_empty());
+        assert_eq!(
+            extract_issue_numbers(Some("Closes #0, fixes #999999999999, resolves #17")),
+            vec![17]
+        );
+        assert!(extract_issue_numbers(Some("Closes other/repo#42")).is_empty());
     }
 
     #[test]
