@@ -237,6 +237,8 @@ The repository stores the contract ID and a cached decimal balance. Balance vers
 
 New escrows use the platform address and a 100-basis-point (1%) TOSS platform fee. The configured token address selects the escrow asset; the code and UI language primarily describe USDC.
 
+New bounty milestones store `#<number>` without the GitHub title to reduce the size of Trustless Work's full-escrow update event and return value. Titles remain in GitHub and the local bounty record. Existing on-chain descriptions and evidence are preserved; retries recognize the minimal and both older formats and still verify amount and receiver. New milestones use `merged` as payout evidence; older milestones retain their original evidence format so missing indexer evidence can be reconstructed consistently. This reduces output size but cannot remove the network's event/return limit: a sufficiently large escrow still needs a contract change or a reconciled rollover. Raising transaction fees does not fix that limit.
+
 Sensitive escrow endpoints additionally use a Redis per-user rate limit of five operations per minute. Stellar payout accounts are validated where applicable.
 
 ## 10. Bounty lifecycle from start to finish
@@ -265,7 +267,7 @@ flowchart TD
 
 ### Bounty creation and pricing
 
-An issue becomes a priced bounty when it carries `rewarded` plus a configured reward label. A `manual` flow can obtain the amount from `@trustless-oss <amount>` in an issue body or privileged comment. An unpriced bounty may exist with zero reward while waiting for a valid amount.
+An issue becomes a priced bounty when it carries `rewarded`, `trustless-oss`, or `bounty` plus a configured reward label. A `manual` (or `custom`) flow can obtain the amount from `@trustless-oss <amount>` in an issue body or privileged comment. An unpriced bounty may exist with zero reward while waiting for a valid amount. Label matching ignores case and surrounding whitespace; `rejected` or `reject` overrides reward labels.
 
 Creation reserves the reward from the repository's cached available balance. If funds are insufficient, the operation does not create an unsafe reservation and maintainers are notified/commented. Before a milestone is locked, maintainers may change a pending reward. Once chain state exists, amount changes are restricted to avoid database/escrow divergence.
 

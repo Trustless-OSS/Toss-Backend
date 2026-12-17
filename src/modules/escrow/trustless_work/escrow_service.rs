@@ -150,11 +150,12 @@ impl TrustlessWorkAPI {
             .as_deref()
             .ok_or_else(|| AppError::bad_request("No escrow deployed"))?;
         let escrow_data = self.fetch_escrow(contract_id).await?;
-        let current_milestones = escrow_data
+        let mut current_milestones = escrow_data
             .get("milestones")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        restore_released_milestone_evidence(&mut current_milestones);
         let receiver = build_receiver(payout_chain, payout_address)?;
         if payout_chain.eq_ignore_ascii_case("stellar") {
             crate::infra::stellar::accounts::require_usdc_payout_account(
@@ -165,7 +166,7 @@ impl TrustlessWorkAPI {
         }
         let reward = issue.reward_amount.unwrap_or(Decimal::ZERO);
         let title = issue.title.as_deref().unwrap_or("");
-        let milestone_data = json!({
+        let mut milestone_data = json!({
             "description": format!("Issue #{}: {}", issue.github_issue_number, title),
             "amount": decimal_json_number(reward, "milestone amount")?,
             "status": MilestoneStatus::Pending.as_str(),
@@ -174,18 +175,25 @@ impl TrustlessWorkAPI {
             "receiver": receiver,
         });
 
-        let mut milestones = current_milestones.clone();
-        let milestone_index = match issue.milestone_index {
-            Some(index) if (index as usize) < milestones.len() => {
-                milestones[index as usize] = milestone_data;
-                index
+        if let Some(milestone_index) =
+            matching_milestone_index(&current_milestones, &milestone_data, issue.milestone_index)?
+        {
+            if issue.milestone_index != Some(milestone_index) {
+                update_issue_status(&self.state, issue.id, "assigned", Some(milestone_index))
+                    .await?;
             }
-            _ => {
-                let index = current_milestones.len() as i32;
-                milestones.push(milestone_data);
-                index
-            }
-        };
+            info!(
+                issue = issue.github_issue_number,
+                milestone_index, "issue already exists on-chain; skipping escrow update"
+            );
+            return Ok(milestone_index);
+        }
+
+        // shortcut: omit new titles to reduce full-escrow event/return size; upgrade the contract when its 16 KiB output limit is reached.
+        milestone_data["description"] = json!(format!("#{}", issue.github_issue_number));
+        let mut milestones = current_milestones;
+        let milestone_index = milestones.len() as i32;
+        milestones.push(milestone_data);
 
         let mut payload = strip_escrow_metadata(&escrow_data);
         if let Some(object) = payload.as_object_mut() {
@@ -272,11 +280,21 @@ impl TrustlessWorkAPI {
             }
         }
 
-        let evidence = format!(
-            "Trustless-OSS automatic payout: GitHub issue #{} closed after merged PR ({})",
-            issue.github_issue_number,
-            issue.title.as_deref().unwrap_or("")
-        );
+        let compact = format!("Issue #{}:", issue.github_issue_number);
+        let evidence = if state.description.as_deref()
+            == Some(format!("#{}", issue.github_issue_number).as_str())
+        {
+            "merged".to_string()
+        } else {
+            payout_evidence(
+                &issue.github_issue_number.to_string(),
+                if state.description.as_deref() == Some(compact.as_str()) {
+                    None
+                } else {
+                    Some(issue.title.as_deref().unwrap_or(""))
+                },
+            )
+        };
 
         // 1) Complete — TW approve requires a non-empty milestone status
         info!(
@@ -518,6 +536,10 @@ impl TrustlessWorkAPI {
         let status_released = status.eq_ignore_ascii_case("released");
 
         Ok(Some(MilestoneChainState {
+            description: milestone
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             index: milestone_index,
             status,
             released: flag("released") || status_released,
@@ -664,7 +686,7 @@ impl TrustlessWorkAPI {
                 total_refunded += distribution_amount;
             }
         } else {
-            let new_milestones: Vec<Value> = milestones
+            let mut new_milestones: Vec<Value> = milestones
                 .iter()
                 .map(|milestone| {
                     if milestone_is_terminal(milestone) {
@@ -684,6 +706,7 @@ impl TrustlessWorkAPI {
                     })
                 })
                 .collect();
+            restore_released_milestone_evidence(&mut new_milestones);
 
             let mut payload = strip_escrow_metadata(&escrow_data);
             if let Some(object) = payload.as_object_mut() {
@@ -902,6 +925,7 @@ impl TrustlessWorkAPI {
 
 #[derive(Debug, Clone)]
 pub struct MilestoneChainState {
+    pub description: Option<String>,
     pub index: i32,
     pub status: String,
     pub released: bool,
@@ -995,7 +1019,7 @@ fn build_receiver(payout_chain: &str, payout_address: &str) -> Result<Value, App
     )))
 }
 
-fn strip_escrow_metadata(escrow_data: &Value) -> Value {
+pub(crate) fn strip_escrow_metadata(escrow_data: &Value) -> Value {
     let mut payload = escrow_data.clone();
     if let Some(object) = payload.as_object_mut() {
         for key in [
@@ -1013,6 +1037,136 @@ fn strip_escrow_metadata(escrow_data: &Value) -> Value {
         }
     }
     payload
+}
+
+fn payout_evidence(issue: &str, title: Option<&str>) -> String {
+    match title {
+        Some(title) => format!("Trustless-OSS automatic payout: GitHub issue #{issue} closed after merged PR ({title})"),
+        None => format!("GitHub issue #{issue} merged"),
+    }
+}
+
+pub(crate) fn restore_released_milestone_evidence(milestones: &mut [Value]) {
+    for milestone in milestones {
+        let released = milestone
+            .get("flags")
+            .and_then(|flags| flags.get("released"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let evidence_is_blank = milestone
+            .get("evidence")
+            .and_then(Value::as_str)
+            .is_some_and(|evidence| evidence.is_empty());
+        if !released || !evidence_is_blank {
+            continue;
+        }
+
+        if milestone
+            .get("description")
+            .and_then(Value::as_str)
+            .and_then(|description| description.strip_prefix('#'))
+            .is_some_and(|issue| issue.parse::<i32>().is_ok())
+        {
+            milestone["evidence"] = json!("merged");
+            continue;
+        }
+
+        let Some((issue, title)) = milestone
+            .get("description")
+            .and_then(Value::as_str)
+            .and_then(|description| description.strip_prefix("Issue #"))
+            .and_then(|description| description.split_once(':'))
+        else {
+            continue;
+        };
+        if issue.parse::<i32>().is_err() {
+            continue;
+        }
+        // shortcut: assumes the title did not change between push and payout, read contract state directly when RPC support exists.
+        let title = if title.is_empty() {
+            None
+        } else if let Some(title) = title.strip_prefix(' ') {
+            Some(title)
+        } else {
+            continue;
+        };
+        let evidence = payout_evidence(issue, title);
+
+        if let Some(object) = milestone.as_object_mut() {
+            object.insert("evidence".to_string(), json!(evidence));
+        }
+    }
+}
+
+fn matching_milestone_index(
+    milestones: &[Value],
+    expected: &Value,
+    stored_index: Option<i32>,
+) -> Result<Option<i32>, AppError> {
+    if let Some(index) = stored_index {
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|index| *index < milestones.len())
+            .ok_or_else(|| AppError::bad_request("Stored escrow milestone is missing on-chain"))?;
+        if milestone_terms_match(&milestones[index], expected) {
+            return Ok(Some(index as i32));
+        }
+        return Err(AppError::bad_request(
+            "Stored escrow milestone terms differ from this bounty; manual reconciliation is required",
+        ));
+    }
+
+    let expected_identity = milestone_identity(expected)
+        .ok_or_else(|| AppError::internal("Generated escrow milestone description is invalid"))?;
+    let mut matches = milestones
+        .iter()
+        .enumerate()
+        .filter(|(_, milestone)| milestone_identity(milestone) == Some(expected_identity));
+    let first = matches.next();
+    if first.is_some() && matches.next().is_some() {
+        return Err(AppError::bad_request(
+            "Multiple escrow milestones exist for this bounty; manual reconciliation is required",
+        ));
+    }
+    match first {
+        Some((index, milestone)) if milestone_terms_match(milestone, expected) => {
+            Ok(Some(index as i32))
+        }
+        Some(_) => Err(AppError::bad_request(
+            "Escrow milestone terms differ from this bounty; manual reconciliation is required",
+        )),
+        None => Ok(None),
+    }
+}
+
+fn milestone_identity(milestone: &Value) -> Option<&str> {
+    milestone
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|description| {
+            description.strip_prefix('#').or_else(|| {
+                description
+                    .strip_prefix("Issue #")
+                    .and_then(|description| description.split_once(':'))
+                    .map(|(issue, _)| issue)
+            })
+        })
+        .filter(|issue| issue.parse::<i32>().is_ok())
+}
+
+fn milestone_terms_match(actual: &Value, expected: &Value) -> bool {
+    let compact_match = milestone_identity(expected).is_some_and(|identity| {
+        let description = actual.get("description").and_then(Value::as_str);
+        description == Some(format!("Issue #{identity}:").as_str())
+            || description == Some(format!("#{identity}").as_str())
+    });
+    (actual.get("description") == expected.get("description") || compact_match)
+        && actual.get("receiver") == expected.get("receiver")
+        && actual
+            .get("amount")
+            .and_then(decimal_from_value)
+            .zip(expected.get("amount").and_then(decimal_from_value))
+            .is_some_and(|(actual, expected)| actual == expected)
 }
 
 fn decimal_from_value(value: &Value) -> Option<Decimal> {
@@ -1122,6 +1276,140 @@ mod tests {
     }
 
     #[test]
+    fn repeated_milestone_push_reuses_matching_on_chain_entry() {
+        let milestones = vec![json!({
+            "description": "Issue #7: Fix retry",
+            "amount": "12.50",
+            "status": "completed",
+            "evidence": "proof",
+            "flags": { "approved": true },
+            "receiver": "G123",
+        })];
+        let expected = json!({
+            "description": "Issue #7: Fix retry",
+            "amount": 12.5,
+            "status": "pending",
+            "evidence": "",
+            "flags": { "approved": false },
+            "receiver": "G123",
+        });
+
+        assert_eq!(
+            matching_milestone_index(&milestones, &expected, None).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            milestones[0].get("evidence").and_then(Value::as_str),
+            Some("proof")
+        );
+    }
+
+    #[test]
+    fn update_payload_restores_evidence_missing_from_indexer() {
+        let mut milestones = vec![
+            json!({
+                "description": "Issue #681: fix liquidation",
+                "status": "PAID",
+                "evidence": "",
+                "flags": { "released": true },
+            }),
+            json!({
+                "description": "Issue #680: keep supplied evidence",
+                "evidence": "custom",
+                "flags": { "released": true },
+            }),
+            json!({
+                "description": "Issue #678: pending work",
+                "evidence": "",
+                "flags": { "released": false },
+            }),
+        ];
+        restore_released_milestone_evidence(&mut milestones);
+
+        assert_eq!(
+            milestones[0]["evidence"],
+            json!("Trustless-OSS automatic payout: GitHub issue #681 closed after merged PR (fix liquidation)")
+        );
+        assert_eq!(milestones[1]["evidence"], json!("custom"));
+        assert_eq!(milestones[2]["evidence"], json!(""));
+    }
+
+    #[test]
+    fn repeated_milestone_push_rejects_changed_terms() {
+        let milestones = vec![json!({
+            "description": "Issue #7: Fix retry",
+            "amount": 12.5,
+            "receiver": "G123",
+        })];
+
+        for expected in [
+            json!({ "description": "Issue #7: Changed title", "amount": 12.5, "receiver": "G123" }),
+            json!({ "description": "Issue #7: Fix retry", "amount": 13, "receiver": "G123" }),
+            json!({ "description": "Issue #7: Fix retry", "amount": 12.5, "receiver": "G456" }),
+        ] {
+            assert!(matching_milestone_index(&milestones, &expected, Some(0)).is_err());
+            assert!(matching_milestone_index(&milestones, &expected, None).is_err());
+        }
+    }
+
+    #[test]
+    fn compact_milestones_reconcile_without_weakening_payment_terms() {
+        for description in ["Issue #683:", "#683"] {
+            let existing = json!({ "description": description, "amount": 10, "receiver": "G123" });
+            let expected = json!({ "description": "Issue #683: Full GitHub title", "amount": 10, "receiver": "G123" });
+            for stored in [None, Some(0)] {
+                assert_eq!(
+                    matching_milestone_index(&[existing.clone()], &expected, stored).unwrap(),
+                    Some(0)
+                );
+                for field in ["amount", "receiver"] {
+                    let mut changed = expected.clone();
+                    changed[field] = json!("different");
+                    assert!(
+                        matching_milestone_index(&[existing.clone()], &changed, stored).is_err()
+                    );
+                }
+            }
+            let other =
+                json!({"description": "Issue #684: Other issue", "amount": 10, "receiver": "G123"});
+            assert!(!milestone_terms_match(&existing, &other));
+            assert!(
+                matching_milestone_index(&[existing.clone(), existing], &expected, None).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_payout_evidence_can_be_restored_without_a_title() {
+        let mut milestones = vec![json!({
+            "description": "Issue #683:", "evidence": "", "flags": {"released": true}
+        })];
+        restore_released_milestone_evidence(&mut milestones);
+        assert_eq!(milestones[0]["evidence"], payout_evidence("683", None));
+        assert_eq!(milestones[0]["evidence"], "GitHub issue #683 merged");
+    }
+
+    #[test]
+    fn minimal_evidence_restoration_preserves_existing_and_pending_entries() {
+        let mut milestones = vec![
+            json!({"description": "#683", "evidence": "", "flags": {"released": true}}),
+            json!({"description": "#684", "evidence": "proof", "flags": {"released": true}}),
+            json!({"description": "#685", "evidence": "", "flags": {"released": false}}),
+            json!({"description": "#invalid", "evidence": "", "flags": {"released": true}}),
+        ];
+        restore_released_milestone_evidence(&mut milestones);
+        assert_eq!(milestones[0]["evidence"], "merged");
+        assert_eq!(milestones[1]["evidence"], "proof");
+        assert_eq!(milestones[2]["evidence"], "");
+        assert_eq!(milestones[3]["evidence"], "");
+        let expected =
+            json!({"description": "Issue #683: title", "amount": 10, "receiver": "G123"});
+        let legacy = json!({"description": "Issue #683:", "amount": 10, "receiver": "G123"});
+        let minimal = json!({"description": "#683", "amount": 10, "receiver": "G123"});
+        assert!(matching_milestone_index(&[legacy, minimal], &expected, None).is_err());
+    }
+
+    #[test]
     fn caps_resolution_at_live_balance() {
         assert_eq!(
             resolution_distribution_amount(Decimal::new(10001, 2), Decimal::from(100), false),
@@ -1140,6 +1428,7 @@ mod tests {
     #[test]
     fn completed_status_covers_completed_and_released() {
         let completed = MilestoneChainState {
+            description: None,
             index: 1,
             status: "completed".into(),
             released: false,
@@ -1150,6 +1439,7 @@ mod tests {
             amount: None,
         };
         let released = MilestoneChainState {
+            description: None,
             index: 1,
             status: "pending".into(),
             released: true,
@@ -1160,6 +1450,7 @@ mod tests {
             amount: None,
         };
         let pending = MilestoneChainState {
+            description: None,
             index: 1,
             status: "pending".into(),
             released: false,

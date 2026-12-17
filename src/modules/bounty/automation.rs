@@ -1,3 +1,7 @@
+use crate::{
+    error::{map_db_err, require_db},
+    shared::models::schema,
+};
 use rust_decimal::Decimal;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -11,10 +15,13 @@ use crate::{
         },
         escrow::trustless_work::escrow_service::TrustlessWorkAPI,
         github::{
-            auth::{fetch_github_pull_request, post_comment, GitHubPullRequest},
+            auth::{
+                fetch_github_pull_request, post_comment, post_maintainer_comment, GitHubPullRequest,
+            },
             comments,
             handlers::helpers::{
-                dispute_milestone, explorer_tx_url, extract_issue_number, resolve_milestone_dispute,
+                dispute_milestone, explorer_tx_url, extract_issue_numbers,
+                resolve_milestone_dispute,
             },
         },
         notification::{
@@ -139,18 +146,12 @@ async fn get_primary_wallet(
     state: &AppState,
     profile_id: Uuid,
 ) -> Result<Option<Wallet>, AppError> {
-    use crate::{
-        error::{map_db_err, require_db},
-        shared::models::schema,
-    };
-
     let mut db = require_db(&state.db)?;
-    let wallets = schema::Wallet::filter_by_profile_id(profile_id)
+    let mut wallets = schema::Wallet::filter_by_profile_id(profile_id)
         .exec(&mut db)
         .await
         .map_err(map_db_err)?;
 
-    let mut wallets = wallets;
     wallets.sort_by_key(|wallet| (wallet.chain != "stellar", !wallet.is_primary));
     Ok(wallets
         .into_iter()
@@ -405,7 +406,7 @@ fn confirm_payout_pull_request(
         };
     }
 
-    if extract_issue_number(pr.body.as_deref()) != Some(issue_number) {
+    if !extract_issue_numbers(pr.body.as_deref()).contains(&issue_number) {
         return MergeConfirmation::Blocked {
             reason: format!(
                 "PR #{} no longer references issue #{issue_number}",
@@ -616,9 +617,9 @@ async fn release_split(
     let maintainer_wallet = get_maintainer_payout_wallet(state, ctx.repo.id, assignee.id).await?;
 
     let Some(maintainer_wallet) = maintainer_wallet else {
-        post_comment(
+        post_maintainer_comment(
             state,
-            &ctx.repo.full_name,
+            &ctx.repo,
             ctx.issue.github_issue_number,
             &comments::split_payout_waiting_for_wallet(&state.config.app_url),
         )
@@ -808,6 +809,36 @@ mod tests {
             confirm_payout_pull_request(&pull(true, "Closes #7", 42), 7, Some(42)),
             MergeConfirmation::Merged
         );
+    }
+
+    #[test]
+    fn one_pr_authorizes_each_linked_issue_only_for_its_assignee() {
+        let mut pr = pull(true, "Closes #7, fixes #8\nResolves #9\nCloses #7", 42);
+        for number in [7, 8, 9] {
+            assert_eq!(
+                confirm_payout_pull_request(&pr, number, Some(42)),
+                MergeConfirmation::Merged
+            );
+            assert!(matches!(
+                confirm_payout_pull_request(&pr, number, Some(99)),
+                MergeConfirmation::Blocked { .. }
+            ));
+        }
+        assert!(matches!(
+            confirm_payout_pull_request(&pr, 10, Some(42)),
+            MergeConfirmation::Blocked { .. }
+        ));
+        pr.merged = false;
+        assert!(matches!(
+            confirm_payout_pull_request(&pr, 9, Some(42)),
+            MergeConfirmation::NotMerged { .. }
+        ));
+        pr.merged = true;
+        pr.labels.push(serde_json::json!({"name": "rejected"}));
+        assert!(matches!(
+            confirm_payout_pull_request(&pr, 9, Some(42)),
+            MergeConfirmation::Blocked { .. }
+        ));
     }
 
     #[test]

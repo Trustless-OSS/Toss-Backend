@@ -16,7 +16,12 @@ use crate::{
         contributor::repository::ensure_contributor,
         escrow::{
             milestone::MilestoneStatus,
-            trustless_work::{api_client::tw_fetch, escrow_service::TrustlessWorkAPI},
+            trustless_work::{
+                api_client::tw_fetch,
+                escrow_service::{
+                    restore_released_milestone_evidence, strip_escrow_metadata, TrustlessWorkAPI,
+                },
+            },
         },
     },
     shared::models::{Bounty, Repo},
@@ -64,6 +69,18 @@ pub fn extract_issue_number(body: Option<&str>) -> Option<i32> {
         .captures(body)
         .and_then(|caps| caps.get(1))
         .and_then(|m| m.as_str().parse().ok())
+}
+
+pub fn extract_issue_numbers(body: Option<&str>) -> Vec<i32> {
+    let mut numbers = Vec::new();
+    for captures in ISSUE_NUMBER_RE.captures_iter(body.unwrap_or_default()) {
+        if let Ok(number) = captures[1].parse::<i32>() {
+            if number > 0 && !numbers.contains(&number) {
+                numbers.push(number);
+            }
+        }
+    }
+    numbers
 }
 
 pub fn extract_manual_amount(body: Option<&str>) -> Option<Decimal> {
@@ -130,12 +147,10 @@ pub async fn adopt_existing_assignee(
     issue: &Value,
     bounty: &Bounty,
 ) -> Result<(), AppError> {
-    // Prefer the full `assignees` list; fall back to the single `assignee`.
     let assignee = issue
         .get("assignees")
         .and_then(Value::as_array)
-        .and_then(|list| list.first())
-        .or_else(|| issue.get("assignee"));
+        .and_then(|list| list.first());
 
     let Some(assignee) = assignee.filter(|a| !a.is_null()) else {
         return Ok(());
@@ -342,26 +357,6 @@ pub async fn resolve_milestone_dispute(
     }
 }
 
-pub fn strip_escrow_metadata(escrow_data: &Value) -> Value {
-    let mut payload = escrow_data.clone();
-    if let Some(obj) = payload.as_object_mut() {
-        for key in [
-            "type",
-            "createdAt",
-            "updatedAt",
-            "balance",
-            "inconsistencies",
-            "contractBaseId",
-            "receiverMemo",
-            "contractId",
-            "signer",
-        ] {
-            obj.remove(key);
-        }
-    }
-    payload
-}
-
 pub async fn zero_milestone_on_chain(
     state: &AppState,
     repo: &Repo,
@@ -392,6 +387,7 @@ pub async fn zero_milestone_on_chain(
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
+    restore_released_milestone_evidence(&mut new_milestones);
 
     let index = milestone_index as usize;
     if index >= new_milestones.len() {
@@ -502,6 +498,21 @@ mod tests {
         assert_eq!(extract_issue_number(Some("Closes #42")), Some(42));
         assert_eq!(extract_issue_number(Some("fixes: # 17")), Some(17));
         assert_eq!(extract_issue_number(Some("related to #9")), None);
+    }
+
+    #[test]
+    fn extracts_all_distinct_linked_issues() {
+        assert_eq!(
+            extract_issue_numbers(Some("Closes #42, fixes: # 17\nRESOLVES #8\nCloses #42")),
+            vec![42, 17, 8]
+        );
+        assert!(extract_issue_numbers(None).is_empty());
+        assert!(extract_issue_numbers(Some("related to #9")).is_empty());
+        assert_eq!(
+            extract_issue_numbers(Some("Closes #0, fixes #999999999999, resolves #17")),
+            vec![17]
+        );
+        assert!(extract_issue_numbers(Some("Closes other/repo#42")).is_empty());
     }
 
     #[test]

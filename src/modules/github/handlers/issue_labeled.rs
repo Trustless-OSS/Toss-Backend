@@ -11,7 +11,7 @@ use crate::{
             get_issue_by_repo_and_github_id, update_pending_issue_reward,
         },
         github::{
-            auth::post_comment,
+            auth::post_maintainer_comment,
             comments,
             handlers::helpers::{
                 adopt_existing_assignee, extract_manual_amount, labels_from_payload,
@@ -66,8 +66,12 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
     let mut all_trigger_labels = reward_labels.clone();
     all_trigger_labels.extend(vec![
         "rewarded".to_string(),
+        "trustless-oss".to_string(),
+        "bounty".to_string(),
         "rejected".to_string(),
+        "reject".to_string(),
         "manual".to_string(),
+        "custom".to_string(),
     ]);
 
     // Check if this event_label is a trigger
@@ -98,16 +102,17 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
 
     let existing = get_issue_by_repo_and_github_id(state, repo.id, github_issue_id).await?;
 
-    if event_label.as_deref() == Some("rejected") {
+    let mut labels = labels_from_payload(issue);
+    if parse_labels(&labels, &reward_labels).is_rejected {
         if let Some(ref existing) = existing {
             if existing.status != "paid" && existing.status != "cancelled" {
                 let reward = crate::modules::bounty::service::reject_bounty_with_pool_refund(
                     state, existing, &repo,
                 )
                 .await?;
-                post_comment(
+                post_maintainer_comment(
                     state,
-                    full_name,
+                    &repo,
                     issue_number,
                     &comments::bounty_cancelled(reward),
                 )
@@ -117,7 +122,6 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
         return Ok(());
     }
 
-    let mut labels = labels_from_payload(issue);
     if let Some(event_label) = &event_label {
         labels.sort_by_key(|label| {
             !label["name"]
@@ -130,22 +134,14 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
         info!(
             repo = full_name,
             issue = issue_number,
-            "bounty label ignored; issue is missing `rewarded`"
+            "bounty label ignored; issue is missing `rewarded`, `trustless-oss`, or `bounty`"
         );
         return Ok(());
     }
 
     if repo.escrow_contract_id.is_none() {
-        post_comment(
-            state,
-            full_name,
-            issue_number,
-            &comments::addressed_to(
-                payload["sender"]["login"].as_str(),
-                comments::ESCROW_SETUP_REQUIRED,
-            ),
-        )
-        .await?;
+        post_maintainer_comment(state, &repo, issue_number, comments::ESCROW_SETUP_REQUIRED)
+            .await?;
         return Err(crate::infra::recovery::waiting_for_funds());
     }
 
@@ -182,9 +178,9 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
         };
 
         adopt_existing_assignee(state, issue, &created).await?;
-        post_comment(
+        post_maintainer_comment(
             state,
-            full_name,
+            &repo,
             issue_number,
             comments::UNPRICED_BOUNTY_CREATED,
         )
@@ -220,13 +216,7 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
                 adopt_existing_assignee(state, issue, &created).await?;
             }
         }
-        post_comment(
-            state,
-            full_name,
-            issue_number,
-            comments::MANUAL_AMOUNT_NEEDED,
-        )
-        .await?;
+        post_maintainer_comment(state, &repo, issue_number, comments::MANUAL_AMOUNT_NEEDED).await?;
         return Ok(());
     }
 
@@ -253,13 +243,8 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
             };
             Service::notify_maintainers_quiet(state, repo.id, n).await;
 
-            post_comment(
-                state,
-                full_name,
-                issue_number,
-                comments::BOUNTY_UPDATE_FAILED,
-            )
-            .await?;
+            post_maintainer_comment(state, &repo, issue_number, comments::BOUNTY_UPDATE_FAILED)
+                .await?;
             return Err(crate::infra::recovery::waiting_for_funds());
         }
         adopt_existing_assignee(state, issue, existing).await?;
@@ -332,18 +317,11 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
         };
         Service::notify_maintainers_quiet(state, repo.id, n).await;
 
-        post_comment(
+        post_maintainer_comment(
             state,
-            full_name,
+            &repo,
             issue_number,
-            &comments::addressed_to(
-                payload["sender"]["login"].as_str(),
-                &comments::labeled_insufficient_balance(
-                    balance,
-                    reward_amount,
-                    &state.config.app_url,
-                ),
-            ),
+            &comments::labeled_insufficient_balance(balance, reward_amount, &state.config.app_url),
         )
         .await?;
         return Err(crate::infra::recovery::waiting_for_funds());
@@ -364,13 +342,17 @@ pub async fn handle_issue_labeled(state: &AppState, payload: &Value) -> Result<(
     };
 
     let contract_id = repo.escrow_contract_id.as_deref().unwrap_or("");
-    post_comment(
+    post_maintainer_comment(
         state,
-        full_name,
+        &repo,
         issue_number,
-        &comments::addressed_to(
-            payload["sender"]["login"].as_str(),
-            &comments::labeled_bounty_created(reward_amount, matched_level, contract_id),
+        &comments::labeled_bounty_created(
+            reward_amount,
+            matched_level,
+            contract_id,
+            issue["assignees"]
+                .as_array()
+                .is_some_and(|assignees| !assignees.is_empty()),
         ),
     )
     .await?;
