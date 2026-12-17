@@ -159,6 +159,26 @@ at `http://localhost:5000/swagger`.
 > If port `5000` is already in use, change `PORT` in `.env` and use the same
 > port in your health-check URL.
 
+## Deploy with Docker
+
+Select the repository root as the build context and `Dockerfile` as the build
+file. The image runs Linux containers on AMD64 and ARM64, including through
+Docker Desktop on macOS and Windows. To build for the current machine, run
+`docker build -t toss-backend .`.
+
+Set the runtime variables listed in `.env.example` in your hosting platform.
+Use PostgreSQL and Redis URLs reachable from the container, fill in the required
+credentials (including `RESEND_API_KEY`), and keep `NODE_ENV=production`. The
+server uses the platform's `PORT` or defaults to 5000. Use `/` for the HTTP
+startup probe. The database user needs permission to apply pending migrations.
+
+To publish one tag for both architectures, use a Buildx builder with support
+for both platforms. Replace the sample tag with your registry repository.
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 -t registry.example.com/team/toss-backend:1 --push .
+```
+
 ## 🔑 Environment guide
 
 The complete template lives in [`.env.example`](.env.example).
